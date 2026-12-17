@@ -1,0 +1,5 @@
+name: ZylvekaiLog
+version: ${project.version}
+main: zylvekai.log.ZylvekaiLog
+api-version: "1.21"
+description: Envia o log do servidor (entrar, sair, chat, mortes, conquistas) para o bot Zylvekai no Discord.

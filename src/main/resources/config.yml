@@ -1,0 +1,6 @@
+# Endereço da API do bot (não mude, a não ser que o bot mude de endereço)
+url: "https://miguelgamebp-bot.fadehost.app/api/minecraft/evento"
+
+# Token gerado no site: Painel > seu servidor > aba Minecraft > "Gerar token".
+# Guarde em segredo!
+token: "COLE_O_TOKEN_AQUI"
