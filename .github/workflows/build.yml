@@ -1,7 +1,12 @@
-name: Compilar plugin
+name: Compilar e publicar plugin
 on:
   push:
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,3 +22,12 @@ jobs:
         with:
           name: ZylvekaiLog
           path: target/ZylvekaiLog.jar
+      # Publica uma Release com o .jar: o link /releases/latest/download/ZylvekaiLog.jar sempre baixa a versão mais nova
+      - name: Publicar Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" target/ZylvekaiLog.jar \
+            --title "ZylvekaiLog v1.0.${{ github.run_number }}" \
+            --notes "Plugin Paper 1.21 que envia o log do servidor para o bot Zylvekai." \
+            --latest
