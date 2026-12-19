@@ -4,3 +4,7 @@ url: "https://miguelgamebp-bot.fadehost.app/api/minecraft/evento"
 # Token gerado no site: Painel > seu servidor > aba Minecraft > "Gerar token".
 # Guarde em segredo!
 token: "COLE_O_TOKEN_AQUI"
+
+# Chat de duas vias: mostra no jogo o que for escrito no canal do log do Discord.
+# Também precisa estar ligado no site (aba Minecraft). Troque para false para desligar aqui.
+ponte: true

@@ -11,6 +11,7 @@ import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -44,6 +45,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
 
         enviar("inicio", null, null, false);
         getLogger().info("Enviando o log para o bot.");
+
+        // chat de duas vias: a cada 2 segundos pergunta ao bot se há mensagens novas do Discord
+        // (só aparecem se a opção estiver ligada no site)
+        if (getConfig().getBoolean("ponte", true)) {
+            final String urlMensagens = url.replaceFirst("/evento$", "/mensagens");
+            getServer().getScheduler().runTaskTimerAsynchronously(this, () -> buscarMensagens(urlMensagens), 60L, 40L);
+        }
     }
 
     @Override
@@ -135,6 +143,42 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
             });
         } catch (Exception ex) {
             avisar("Falha ao enviar: " + ex.getMessage());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void buscarMensagens(String urlMensagens) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(urlMensagens))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer " + token)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+
+            if (r.statusCode() == 401) {
+                avisar("Token recusado pelo bot. Gere um novo no site e atualize o config.yml.");
+                return;
+            }
+
+            if (r.statusCode() != 200 || r.body().isBlank()) return;
+
+            for (String linha : r.body().split("\n")) {
+                int i = linha.indexOf('\t');
+                if (i < 0) continue;
+
+                final String autor = linha.substring(0, i);
+                final String texto = linha.substring(i + 1);
+
+                // enviar ao chat precisa ser feito na thread principal do servidor
+                getServer().getScheduler().runTask(this,
+                        () -> getServer().broadcastMessage("\u00a79[Discord] \u00a7f" + autor + "\u00a77: \u00a7f" + texto));
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            avisar("Não consegui buscar mensagens do Discord: " + ex.getMessage());
         }
     }
 
