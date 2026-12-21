@@ -1,5 +1,8 @@
 package zylvekai.log;
 
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -144,6 +147,54 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         } catch (Exception ex) {
             avisar("Falha ao enviar: " + ex.getMessage());
         }
+    }
+
+    // /vincular: pede um código ao bot; a pessoa usa esse código no Discord (/minecraft vincular)
+    @Override
+    public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
+        if (!cmd.getName().equalsIgnoreCase("vincular")) return false;
+
+        if (!(sender instanceof Player p)) {
+            sender.sendMessage("Só jogadores podem usar este comando.");
+            return true;
+        }
+
+        if (http == null) {
+            p.sendMessage("\u00a7cO plugin ainda não está configurado (falta o token no config.yml).");
+            return true;
+        }
+
+        String corpo = "{\"jogador\":" + json(p.getName()) + ",\"uuid\":" + json(p.getUniqueId().toString()) + "}";
+
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url.replaceFirst("/evento$", "/vincular")))
+                .timeout(Duration.ofSeconds(5))
+                .header("Authorization", "Bearer " + token)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(corpo))
+                .build();
+
+        http.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).whenComplete((r, erro) -> {
+            final String msg;
+
+            if (erro != null) {
+                msg = "\u00a7cNão consegui falar com o bot agora. Tente de novo em instantes.";
+            } else if (r.statusCode() == 200) {
+                String[] partes = r.body().trim().split("\t");
+                String codigo = partes[0];
+                String minutos = partes.length > 1 ? partes[1] : "10";
+                msg = "\u00a7aSeu código: \u00a7e\u00a7l" + codigo
+                        + "\n\u00a77No Discord, use \u00a7f/minecraft vincular codigo:" + codigo
+                        + "\u00a77 em até " + minutos + " minutos.";
+            } else if (r.statusCode() == 429) {
+                msg = "\u00a7cMuitos pedidos agora. Tente de novo em instantes.";
+            } else {
+                msg = "\u00a7cNão foi possível gerar o código (erro " + r.statusCode() + ").";
+            }
+
+            getServer().getScheduler().runTask(this, () -> p.sendMessage(msg));
+        });
+
+        return true;
     }
 
     @SuppressWarnings("deprecation")

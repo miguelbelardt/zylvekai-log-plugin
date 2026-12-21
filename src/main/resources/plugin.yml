@@ -3,3 +3,7 @@ version: ${project.version}
 main: zylvekai.log.ZylvekaiLog
 api-version: "1.21"
 description: Envia o log do servidor (entrar, sair, chat, mortes, conquistas) para o bot Zylvekai no Discord.
+commands:
+  vincular:
+    description: Gera um código para vincular seu nick do Minecraft ao seu Discord.
+    usage: /vincular
