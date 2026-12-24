@@ -8,3 +8,8 @@ token: "COLE_O_TOKEN_AQUI"
 # Chat de duas vias: mostra no jogo o que for escrito no canal do log do Discord.
 # Também precisa estar ligado no site (aba Minecraft). Troque para false para desligar aqui.
 ponte: true
+
+# Controle pelo Discord (/minecraft parar e /minecraft comando).
+# Também precisa estar ligado no site (aba Minecraft). Mesmo assim, só funciona para
+# jogadores vinculados que sejam OP neste servidor. Troque para false para desligar aqui.
+controle: true

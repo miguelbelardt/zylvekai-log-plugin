@@ -1,5 +1,6 @@
 package zylvekai.log;
 
+import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -20,6 +21,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Locale;
+import java.util.UUID;
 
 /**
  * Envia eventos do servidor para o bot Zylvekai.
@@ -54,6 +56,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         if (getConfig().getBoolean("ponte", true)) {
             final String urlMensagens = url.replaceFirst("/evento$", "/mensagens");
             getServer().getScheduler().runTaskTimerAsynchronously(this, () -> buscarMensagens(urlMensagens), 60L, 40L);
+        }
+
+        // controle pelo Discord (/minecraft parar e /minecraft comando): só funciona se estiver
+        // ligado no site, e SEMPRE exige que o jogador vinculado seja OP aqui no servidor
+        if (getConfig().getBoolean("controle", true)) {
+            final String urlAcoes = url.replaceFirst("/evento$", "/acoes");
+            getServer().getScheduler().runTaskTimerAsynchronously(this, () -> buscarAcoes(urlAcoes), 80L, 40L);
         }
     }
 
@@ -231,6 +240,92 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         } catch (Exception ex) {
             avisar("Não consegui buscar mensagens do Discord: " + ex.getMessage());
         }
+    }
+
+    // ---------- controle pelo Discord ----------
+
+    private void buscarAcoes(String urlAcoes) {
+        try {
+            HttpRequest req = HttpRequest.newBuilder(URI.create(urlAcoes))
+                    .timeout(Duration.ofSeconds(5))
+                    .header("Authorization", "Bearer " + token)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+
+            if (r.statusCode() != 200 || r.body().isBlank()) return;
+
+            for (String linha : r.body().split("\n")) {
+                String[] p = linha.split("\t", 4);
+                if (p.length < 3) continue;
+
+                final String id = p[0];
+                final String uuid = p[1];
+                final String tipo = p[2];
+                final String texto = p.length > 3 ? p[3] : "";
+
+                // executar comandos precisa ser feito na thread principal do servidor
+                getServer().getScheduler().runTask(this, () -> executar(urlAcoes, id, uuid, tipo, texto));
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ex) {
+            avisar("Não consegui buscar ações do Discord: " + ex.getMessage());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void executar(String urlAcoes, String id, String uuidSemTracos, String tipo, String texto) {
+        UUID uuid;
+
+        try {
+            uuid = UUID.fromString(uuidSemTracos.replaceFirst(
+                    "(\\p{XDigit}{8})(\\p{XDigit}{4})(\\p{XDigit}{4})(\\p{XDigit}{4})(\\p{XDigit}{12})", "$1-$2-$3-$4-$5"));
+        } catch (Exception e) {
+            responder(urlAcoes, id, false, "Jogador inválido.");
+            return;
+        }
+
+        OfflinePlayer jogador = getServer().getOfflinePlayer(uuid);
+        String nome = jogador.getName() != null ? jogador.getName() : uuidSemTracos;
+
+        // a checagem que importa: o jogador vinculado precisa ser OP AQUI, não só no Discord
+        if (!jogador.isOp()) {
+            getLogger().warning(nome + " tentou usar o controle pelo Discord, mas não é OP.");
+            responder(urlAcoes, id, false, "Você não é OP neste servidor do Minecraft.");
+            return;
+        }
+
+        if (tipo.equals("parar")) {
+            getLogger().info(nome + " pediu para parar o servidor pelo Discord.");
+            getServer().broadcastMessage("\u00a7c[Discord] \u00a7f" + nome + "\u00a7c está parando o servidor em 5 segundos.");
+            responder(urlAcoes, id, true, "O servidor vai parar em 5 segundos.");
+            getServer().getScheduler().runTaskLater(this, () -> getServer().shutdown(), 100L);
+            return;
+        }
+
+        if (tipo.equals("comando") && !texto.isBlank()) {
+            getLogger().info(nome + " executou pelo Discord: /" + texto);
+            boolean ok = getServer().dispatchCommand(getServer().getConsoleSender(), texto);
+            responder(urlAcoes, id, ok, ok ? "Comando executado." : "Comando desconhecido ou não pôde ser executado.");
+            return;
+        }
+
+        responder(urlAcoes, id, false, "Ação desconhecida.");
+    }
+
+    private void responder(String urlAcoes, String id, boolean ok, String mensagem) {
+        String corpo = "{\"id\":" + json(id) + ",\"ok\":" + ok + ",\"mensagem\":" + json(mensagem) + "}";
+
+        HttpRequest req = HttpRequest.newBuilder(URI.create(urlAcoes))
+                .timeout(Duration.ofSeconds(5))
+                .header("Authorization", "Bearer " + token)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .POST(HttpRequest.BodyPublishers.ofString(corpo))
+                .build();
+
+        http.sendAsync(req, HttpResponse.BodyHandlers.discarding());
     }
 
     // avisa no console só uma vez, para não encher o log
