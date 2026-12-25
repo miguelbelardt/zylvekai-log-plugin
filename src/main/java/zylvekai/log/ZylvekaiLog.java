@@ -9,30 +9,50 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
+import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerAdvancementDoneEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.net.URI;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Envia eventos do servidor para o bot Zylvekai.
  * Os eventos são enviados em segundo plano, então nunca travam o servidor.
+ *
+ * Escrito em Java 8 e só com a API básica do Bukkit, para rodar de Minecraft 1.12.2 em diante
+ * (Spigot, Paper e derivados).
  */
 public class ZylvekaiLog extends JavaPlugin implements Listener {
 
-    private HttpClient http;
+    private static final int TEMPO_LIMITE_MS = 5000;
+
     private String url;
     private String token;
+    private boolean configurado = false;
     private boolean avisouErro = false;
+
+    // uma fila só: os eventos chegam ao bot na mesma ordem em que aconteceram
+    private ExecutorService fila;
+
+    private static class Resposta {
+        final int codigo;
+        final String corpo;
+
+        Resposta(int codigo, String corpo) {
+            this.codigo = codigo;
+            this.corpo = corpo;
+        }
+    }
 
     @Override
     public void onEnable() {
@@ -40,12 +60,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         url = getConfig().getString("url", "");
         token = getConfig().getString("token", "");
 
-        if (token == null || token.isBlank() || token.startsWith("COLE_")) {
+        if (vazio(token) || token.startsWith("COLE_")) {
             getLogger().warning("Token não configurado. Edite plugins/ZylvekaiLog/config.yml e reinicie.");
             return;
         }
 
-        http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        configurado = true;
+        fila = Executors.newSingleThreadExecutor();
         getServer().getPluginManager().registerEvents(this, this);
 
         enviar("inicio", null, null, false);
@@ -55,21 +76,35 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         // (só aparecem se a opção estiver ligada no site)
         if (getConfig().getBoolean("ponte", true)) {
             final String urlMensagens = url.replaceFirst("/evento$", "/mensagens");
-            getServer().getScheduler().runTaskTimerAsynchronously(this, () -> buscarMensagens(urlMensagens), 60L, 40L);
+            getServer().getScheduler().runTaskTimerAsynchronously(this, new Runnable() {
+                @Override
+                public void run() {
+                    buscarMensagens(urlMensagens);
+                }
+            }, 60L, 40L);
         }
 
         // controle pelo Discord (/minecraft parar e /minecraft comando): só funciona se estiver
         // ligado no site, e SEMPRE exige que o jogador vinculado seja OP aqui no servidor
         if (getConfig().getBoolean("controle", true)) {
             final String urlAcoes = url.replaceFirst("/evento$", "/acoes");
-            getServer().getScheduler().runTaskTimerAsynchronously(this, () -> buscarAcoes(urlAcoes), 80L, 40L);
+            getServer().getScheduler().runTaskTimerAsynchronously(this, new Runnable() {
+                @Override
+                public void run() {
+                    buscarAcoes(urlAcoes);
+                }
+            }, 80L, 40L);
         }
     }
 
     @Override
     public void onDisable() {
+        if (!configurado) return;
+
         // aqui o servidor já está parando: envia direto (rápido, com limite de tempo)
-        if (http != null) enviar("parada", null, null, true);
+        enviar("parada", null, null, true);
+
+        if (fila != null) fila.shutdown();
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -83,18 +118,17 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    @SuppressWarnings("deprecation")
     public void aoFalar(AsyncPlayerChatEvent e) {
         enviar("chat", e.getPlayer().getName(), e.getMessage(), false);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    @SuppressWarnings("deprecation")
     public void aoMorrer(PlayerDeathEvent e) {
         String msg = e.getDeathMessage();
-        enviar("morte", e.getEntity().getName(), msg == null || msg.isBlank() ? e.getEntity().getName() + " morreu." : msg, false);
+        enviar("morte", e.getEntity().getName(), vazio(msg) ? e.getEntity().getName() + " morreu." : msg, false);
     }
 
+    // conquistas existem a partir da 1.12; em versões sem esse evento o plugin só não avisa conquistas
     @EventHandler(priority = EventPriority.MONITOR)
     public void aoConquistar(PlayerAdvancementDoneEvent e) {
         String chave = e.getAdvancement().getKey().getKey(); // ex.: story/mine_diamond
@@ -102,6 +136,10 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
 
         String nome = chave.substring(chave.lastIndexOf('/') + 1).replace('_', ' ');
         enviar("conquista", e.getPlayer().getName(), capitalizar(nome), false);
+    }
+
+    private static boolean vazio(String s) {
+        return s == null || s.trim().isEmpty();
     }
 
     private static String capitalizar(String t) {
@@ -119,40 +157,98 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         StringBuilder sb = new StringBuilder("\"");
         for (char c : s.toCharArray()) {
             switch (c) {
-                case '"' -> sb.append("\\\"");
-                case '\\' -> sb.append("\\\\");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
                     if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
                     else sb.append(c);
-                }
             }
         }
         return sb.append('"').toString();
     }
 
-    private void enviar(String tipo, String jogador, String texto, boolean esperar) {
-        String corpo = "{\"tipo\":" + json(tipo) + ",\"jogador\":" + json(jogador) + ",\"texto\":" + json(texto) + "}";
+    private static String lerTudo(InputStream in) throws Exception {
+        ByteArrayOutputStream saida = new ByteArrayOutputStream();
+        byte[] buffer = new byte[2048];
+        int n;
+        while ((n = in.read(buffer)) > 0) saida.write(buffer, 0, n);
+        return new String(saida.toByteArray(), StandardCharsets.UTF_8);
+    }
 
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                .timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer " + token)
-                .header("Content-Type", "application/json; charset=utf-8")
-                .POST(HttpRequest.BodyPublishers.ofString(corpo))
-                .build();
+    /** Faz uma requisição HTTP (bloqueante: chame sempre fora da thread principal). */
+    private Resposta requisitar(String metodo, String endereco, String corpo) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(endereco).openConnection();
 
         try {
-            if (esperar) {
-                http.send(req, HttpResponse.BodyHandlers.discarding());
-                return;
+            c.setRequestMethod(metodo);
+            c.setConnectTimeout(TEMPO_LIMITE_MS);
+            c.setReadTimeout(TEMPO_LIMITE_MS);
+            c.setRequestProperty("Authorization", "Bearer " + token);
+
+            if (corpo != null) {
+                c.setDoOutput(true);
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                OutputStream o = c.getOutputStream();
+                try {
+                    o.write(corpo.getBytes(StandardCharsets.UTF_8));
+                } finally {
+                    o.close();
+                }
             }
 
-            http.sendAsync(req, HttpResponse.BodyHandlers.discarding()).whenComplete((r, erro) -> {
-                if (erro != null) avisar("Não consegui falar com o bot: " + erro.getMessage());
-                else if (r.statusCode() == 401) avisar("Token recusado pelo bot. Gere um novo no site e atualize o config.yml.");
-            });
+            int codigo = c.getResponseCode();
+            InputStream in = codigo >= 400 ? c.getErrorStream() : c.getInputStream();
+            String texto = "";
+
+            if (in != null) {
+                try {
+                    texto = lerTudo(in);
+                } finally {
+                    in.close();
+                }
+            }
+
+            return new Resposta(codigo, texto);
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    private void enviar(final String tipo, String jogador, String texto, boolean esperar) {
+        final String corpo = "{\"tipo\":" + json(tipo) + ",\"jogador\":" + json(jogador) + ",\"texto\":" + json(texto) + "}";
+
+        final Runnable envio = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Resposta r = requisitar("POST", url, corpo);
+                    if (r.codigo == 401) avisar("Token recusado pelo bot. Gere um novo no site e atualize o config.yml.");
+                } catch (Exception ex) {
+                    avisar("Não consegui falar com o bot: " + ex.getMessage());
+                }
+            }
+        };
+
+        if (esperar) {
+            envio.run();
+            return;
+        }
+
+        try {
+            fila.execute(envio);
         } catch (Exception ex) {
             avisar("Falha ao enviar: " + ex.getMessage());
         }
@@ -163,68 +259,72 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         if (!cmd.getName().equalsIgnoreCase("vincular")) return false;
 
-        if (!(sender instanceof Player p)) {
+        if (!(sender instanceof Player)) {
             sender.sendMessage("Só jogadores podem usar este comando.");
             return true;
         }
 
-        if (http == null) {
+        final Player p = (Player) sender;
+
+        if (!configurado) {
             p.sendMessage("\u00a7cO plugin ainda não está configurado (falta o token no config.yml).");
             return true;
         }
 
-        String corpo = "{\"jogador\":" + json(p.getName()) + ",\"uuid\":" + json(p.getUniqueId().toString()) + "}";
+        final String corpo = "{\"jogador\":" + json(p.getName()) + ",\"uuid\":" + json(p.getUniqueId().toString()) + "}";
+        final String endereco = url.replaceFirst("/evento$", "/vincular");
 
-        HttpRequest req = HttpRequest.newBuilder(URI.create(url.replaceFirst("/evento$", "/vincular")))
-                .timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer " + token)
-                .header("Content-Type", "application/json; charset=utf-8")
-                .POST(HttpRequest.BodyPublishers.ofString(corpo))
-                .build();
+        getServer().getScheduler().runTaskAsynchronously(this, new Runnable() {
+            @Override
+            public void run() {
+                String resultado;
 
-        http.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).whenComplete((r, erro) -> {
-            final String msg;
+                try {
+                    Resposta r = requisitar("POST", endereco, corpo);
 
-            if (erro != null) {
-                msg = "\u00a7cNão consegui falar com o bot agora. Tente de novo em instantes.";
-            } else if (r.statusCode() == 200) {
-                String[] partes = r.body().trim().split("\t");
-                String codigo = partes[0];
-                String minutos = partes.length > 1 ? partes[1] : "10";
-                msg = "\u00a7aSeu código: \u00a7e\u00a7l" + codigo
-                        + "\n\u00a77No Discord, use \u00a7f/minecraft vincular codigo:" + codigo
-                        + "\u00a77 em até " + minutos + " minutos.";
-            } else if (r.statusCode() == 429) {
-                msg = "\u00a7cMuitos pedidos agora. Tente de novo em instantes.";
-            } else {
-                msg = "\u00a7cNão foi possível gerar o código (erro " + r.statusCode() + ").";
+                    if (r.codigo == 200) {
+                        String[] partes = r.corpo.trim().split("\t");
+                        String codigo = partes[0];
+                        String minutos = partes.length > 1 ? partes[1] : "10";
+                        resultado = "\u00a7aSeu código: \u00a7e\u00a7l" + codigo
+                                + "\n\u00a77No Discord, use \u00a7f/minecraft vincular codigo:" + codigo
+                                + "\u00a77 em até " + minutos + " minutos.";
+                    } else if (r.codigo == 429) {
+                        resultado = "\u00a7cMuitos pedidos agora. Tente de novo em instantes.";
+                    } else {
+                        resultado = "\u00a7cNão foi possível gerar o código (erro " + r.codigo + ").";
+                    }
+                } catch (Exception ex) {
+                    resultado = "\u00a7cNão consegui falar com o bot agora. Tente de novo em instantes.";
+                }
+
+                final String msg = resultado;
+
+                // mandar mensagem ao jogador precisa ser feito na thread principal do servidor
+                getServer().getScheduler().runTask(ZylvekaiLog.this, new Runnable() {
+                    @Override
+                    public void run() {
+                        p.sendMessage(msg);
+                    }
+                });
             }
-
-            getServer().getScheduler().runTask(this, () -> p.sendMessage(msg));
         });
 
         return true;
     }
 
-    @SuppressWarnings("deprecation")
     private void buscarMensagens(String urlMensagens) {
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(urlMensagens))
-                    .timeout(Duration.ofSeconds(5))
-                    .header("Authorization", "Bearer " + token)
-                    .GET()
-                    .build();
+            Resposta r = requisitar("GET", urlMensagens, null);
 
-            HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-
-            if (r.statusCode() == 401) {
+            if (r.codigo == 401) {
                 avisar("Token recusado pelo bot. Gere um novo no site e atualize o config.yml.");
                 return;
             }
 
-            if (r.statusCode() != 200 || r.body().isBlank()) return;
+            if (r.codigo != 200 || vazio(r.corpo)) return;
 
-            for (String linha : r.body().split("\n")) {
+            for (String linha : r.corpo.split("\n")) {
                 int i = linha.indexOf('\t');
                 if (i < 0) continue;
 
@@ -232,11 +332,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
                 final String texto = linha.substring(i + 1);
 
                 // enviar ao chat precisa ser feito na thread principal do servidor
-                getServer().getScheduler().runTask(this,
-                        () -> getServer().broadcastMessage("\u00a79[Discord] \u00a7f" + autor + "\u00a77: \u00a7f" + texto));
+                getServer().getScheduler().runTask(this, new Runnable() {
+                    @Override
+                    public void run() {
+                        getServer().broadcastMessage("\u00a79[Discord] \u00a7f" + autor + "\u00a77: \u00a7f" + texto);
+                    }
+                });
             }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
         } catch (Exception ex) {
             avisar("Não consegui buscar mensagens do Discord: " + ex.getMessage());
         }
@@ -244,19 +346,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
 
     // ---------- controle pelo Discord ----------
 
-    private void buscarAcoes(String urlAcoes) {
+    private void buscarAcoes(final String urlAcoes) {
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(urlAcoes))
-                    .timeout(Duration.ofSeconds(5))
-                    .header("Authorization", "Bearer " + token)
-                    .GET()
-                    .build();
+            Resposta r = requisitar("GET", urlAcoes, null);
 
-            HttpResponse<String> r = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (r.codigo != 200 || vazio(r.corpo)) return;
 
-            if (r.statusCode() != 200 || r.body().isBlank()) return;
-
-            for (String linha : r.body().split("\n")) {
+            for (String linha : r.corpo.split("\n")) {
                 String[] p = linha.split("\t", 4);
                 if (p.length < 3) continue;
 
@@ -266,10 +362,13 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
                 final String texto = p.length > 3 ? p[3] : "";
 
                 // executar comandos precisa ser feito na thread principal do servidor
-                getServer().getScheduler().runTask(this, () -> executar(urlAcoes, id, uuid, tipo, texto));
+                getServer().getScheduler().runTask(this, new Runnable() {
+                    @Override
+                    public void run() {
+                        executar(urlAcoes, id, uuid, tipo, texto);
+                    }
+                });
             }
-        } catch (InterruptedException ex) {
-            Thread.currentThread().interrupt();
         } catch (Exception ex) {
             avisar("Não consegui buscar ações do Discord: " + ex.getMessage());
         }
@@ -301,11 +400,16 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
             getLogger().info(nome + " pediu para parar o servidor pelo Discord.");
             getServer().broadcastMessage("\u00a7c[Discord] \u00a7f" + nome + "\u00a7c está parando o servidor em 5 segundos.");
             responder(urlAcoes, id, true, "O servidor vai parar em 5 segundos.");
-            getServer().getScheduler().runTaskLater(this, () -> getServer().shutdown(), 100L);
+            getServer().getScheduler().runTaskLater(this, new Runnable() {
+                @Override
+                public void run() {
+                    getServer().shutdown();
+                }
+            }, 100L);
             return;
         }
 
-        if (tipo.equals("comando") && !texto.isBlank()) {
+        if (tipo.equals("comando") && !vazio(texto)) {
             getLogger().info(nome + " executou pelo Discord: /" + texto);
             boolean ok = getServer().dispatchCommand(getServer().getConsoleSender(), texto);
             responder(urlAcoes, id, ok, ok ? "Comando executado." : "Comando desconhecido ou não pôde ser executado.");
@@ -315,17 +419,23 @@ public class ZylvekaiLog extends JavaPlugin implements Listener {
         responder(urlAcoes, id, false, "Ação desconhecida.");
     }
 
-    private void responder(String urlAcoes, String id, boolean ok, String mensagem) {
-        String corpo = "{\"id\":" + json(id) + ",\"ok\":" + ok + ",\"mensagem\":" + json(mensagem) + "}";
+    private void responder(final String urlAcoes, String id, boolean ok, String mensagem) {
+        final String corpo = "{\"id\":" + json(id) + ",\"ok\":" + ok + ",\"mensagem\":" + json(mensagem) + "}";
 
-        HttpRequest req = HttpRequest.newBuilder(URI.create(urlAcoes))
-                .timeout(Duration.ofSeconds(5))
-                .header("Authorization", "Bearer " + token)
-                .header("Content-Type", "application/json; charset=utf-8")
-                .POST(HttpRequest.BodyPublishers.ofString(corpo))
-                .build();
-
-        http.sendAsync(req, HttpResponse.BodyHandlers.discarding());
+        try {
+            fila.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        requisitar("POST", urlAcoes, corpo);
+                    } catch (Exception ex) {
+                        avisar("Não consegui responder ao bot: " + ex.getMessage());
+                    }
+                }
+            });
+        } catch (Exception ex) {
+            avisar("Falha ao responder: " + ex.getMessage());
+        }
     }
 
     // avisa no console só uma vez, para não encher o log

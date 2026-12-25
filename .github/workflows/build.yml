@@ -29,5 +29,5 @@ jobs:
         run: |
           gh release create "v1.0.${{ github.run_number }}" target/ZylvekaiLog.jar \
             --title "ZylvekaiLog v1.0.${{ github.run_number }}" \
-            --notes "Plugin Paper 1.21 que envia o log do servidor para o bot Zylvekai." \
+            --notes "Plugin (Spigot/Paper 1.12.2 em diante, Java 8) que envia o log do servidor para o bot Zylvekai." \
             --latest
